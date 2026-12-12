@@ -1,8 +1,8 @@
 name: Dependabot auto-merge
 
-# pull_request_target runs this file from main with a write token; it never
-# checks out the PR's code, so a malicious PR cannot rewrite what runs here.
-on: pull_request_target
+# Not pull_request_target: GitHub blocks it on public repos by default, and the run
+# dies at startup. A fork PR can edit this file but only ever gets a read-only token.
+on: pull_request
 
 permissions:
   contents: write
