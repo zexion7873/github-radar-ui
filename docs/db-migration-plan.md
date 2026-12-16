@@ -30,7 +30,7 @@
 | 寫入 | `blog-radar` routine | 只 create（去重靠 Slack 歷史，不靠 Notion） |
 | 寫入 | `loot-radar-triage`（本機 skill） | 用 view 讀 → 寫 `Status`+`Verdict`，並為 heat 候選 create 新列 |
 | 寫入 | UI 的 loot Status Server Action | PATCH 一個 select |
-| 讀取 | github-radar-ui | `queryAll` 讀全表 + `unstable_cache` 600 s |
+| 讀取 | github-radar-ui | `queryAll` 讀全表 + `unstable_cache` 600 s；blog 的 `Summary` 不進列表，由 `/blog/[id]` 單篇讀 |
 | 讀取 | radar-rag `/sync` | `NotionClient` 讀 trending + blog，每週一次全量刷新 |
 | 守門 | `contract-guard` routine | 拿 Notion schema 對照 UI 原始碼 + 檢查各寫入端有沒有在跑 |
 
@@ -51,6 +51,7 @@
 | D5 | driver 用 `@neondatabase/serverless`（HTTP 模式）；migration 用純 SQL 檔加一支小 runner | 輸家是 Drizzle／Prisma：為三張表引進一整個 ORM 和 codegen。HTTP driver 一個 request 一個 query，不用連線池，適合 Vercel function。 |
 | D6 | `revalidate` 從 600 s 拉長到 3600 s，**每一次 ingest 寫入都呼叫 `updateTag`** | 輸家是維持 600 s。寫入現在經過 UI，所以新資料會即時可見，靠的是寫入時主動失效，不是靠 TTL。TTL 只用來兜住「有人直接在 Neon console 改資料」的情況，上限 1 小時。算 CU：最壞情況每表每小時喚醒一次 × 5 分鐘 × 0.25 CU，約 15 CU-h／月，遠低於 100。 |
 | D7 | **function 和 DB 都放 Singapore**：Neon AWS ap-southeast-1，Vercel function region `sin1` | 輸家是 function 留在預設的 `iad1`、DB 開 us-east-1。function 留在美國只是為了遷就 Notion，搬完之後它只跟 DB 講話，而讀者大多在台灣。另一個輸家是只把 DB 搬到亞洲：function 每次 query 都要跨一次太平洋，是最糟的組合。Hobby plan 可以自選單一 region。 |
+| D8 | **部落格改成分頁讀，搜尋搬到伺服器**；trending 和 loot 維持整張表快取。細節見 §5.1 | 輸家一：整張表塞一筆快取照搬過來。Vercel 單筆快取上限 2 MB，超過就不存，也不報錯；換了 DB 這個上限還在。2026-12-17 部落格列表是 0.8 MB（1009 篇，每月約 +150 篇），約 2600 篇就會撞到。輸家二：現在就在 Notion 上做分頁。每次查詢約 0.5 s，又受 3 req/s 限制，而且搬完就要重寫。trending（0.2 MB）和四張 loot（各 0.3 MB 以下）離上限還很遠。 |
 
 ## 4. Schema 草稿
 
@@ -131,7 +132,7 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 | `GET` | `/api/ingest/loot/{target}/keys` | loot, triage | `repo`+`week`+`status`，供去重 |
 | `PATCH` | `/api/ingest/loot/{target}/{id}` | triage | 只能改 `status`+`verdict` |
 | `POST` | `/api/ingest/blog` | blog | `ON CONFLICT (url) DO NOTHING`（blog 本來就不更新）；回傳哪些是新的 |
-| `GET` | `/api/ingest/health` | guard | 每張表（loot 按 target 分開）最新的 `created_at` 和 `week`，供活性檢查 |
+| `GET` | `/api/ingest/health` | guard | 每張表（loot 按 target 分開）最新的 `created_at` 和 `week`，供活性檢查；另外回傳 `cache_bytes`（被整張快取的欄位總 bytes，用 `octet_length` 算），供容量警報 |
 
 **原本寫在 prompt 裡的規則，改由伺服器強制執行**（這是 Notion 版本做不到的）：
 - loot upsert：`ON CONFLICT … DO UPDATE … WHERE loot.status = 'new'`。人已經裁決過的列不會被同週重跑覆蓋，被跳過的列在回應裡列成 `dedup escape`。
@@ -141,6 +142,27 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 - token 的範圍限制要真的生效，前提見 §8 第 1 條（目前所有 routine 共用同一個 environment）。
 
 **proxy.ts**：`/api/ingest/*` 不能被登入閘門重導向，因為 routine 沒有 cookie。
+
+### 5.1 部落格的讀取方式（D8）
+
+現在四個地方都載入整張部落格表，但多數只用到幾篇。搬到 SQL 之後各查各的：
+
+| 誰 | 需要什麼 | 查詢 |
+|---|---|---|
+| `/blog` 第一頁 | 官方／個人／其他各 25 篇，不含 `summary` | 每組一次 `LIMIT 25` |
+| `/blog` 的計數和來源篩選 | 每組篇數、每個來源的篇數、最新的 `archived`（「新」標籤的基準） | 一次 `GROUP BY` |
+| `/blog` 載入更多 | 某一組的下一批 | keyset 分頁 |
+| `/blog` 搜尋 | 標題、簡介、點評和**全文摘要** | `ILIKE` 加 `LIMIT` |
+| `/blog/[id]` | 一篇，含 `summary` | `WHERE id = $1` |
+| 首頁 | 最新 5 篇，加上最新日期（同步時間） | `LIMIT 5` 加 `MAX` |
+| `/ask` 範例題 | 1 篇歸檔滿 8 天的 | `LIMIT 1` |
+
+- **用 keyset，不用 `OFFSET`**：blog-radar 每天都在最前面插入新文章，`OFFSET` 會讓讀者按「載入更多」時看到重複的文章。排序鍵是 `published DESC NULLS LAST, archived DESC, id DESC`，`published` 可能是空的，游標要處理這個情況。
+- **搜尋用 `ILIKE`，不用 Postgres 全文檢索**：內建的 `tsvector` 不會斷中文詞。幾千列直接掃就夠，實測變慢再考慮 `pg_trgm`。使用者輸入的 `%` 和 `_` 要跳脫。
+- **全文摘要可以重新搜到**：2026-12-17 為了把快取壓到 2 MB 以下，列表搜尋拿掉了 `Summary`；搜尋搬到伺服器後就沒有這個限制。
+- **`source` 要先正規化才能 `GROUP BY`**：現在由 `canonicalBlogSource` 在讀取時把同一個網域的不同寫法合併。改成 ingest API 寫入時就合併，backfill 也套用同一個函式。
+- **快取**：第一頁、計數、首頁和 `/ask` 的查詢照 D6 快取，tag 用 `db:blog`。載入更多和搜尋依參數各自快取。
+- **搜尋是公開的，而且會喚醒 DB**：限制關鍵字長度、停止輸入才送出、按 IP 限流。compute 全月不休眠要約 180 CU-h，超過 Free plan 的 100（見 §8 第 2 條）。
 
 ## 6. 分階段執行
 
@@ -195,7 +217,7 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 
 1. 重跑 backfill
 2. 把 trending、blog、4 個 loot trigger 的 environment 改綁 `radar-trending`／`radar-blog`／`radar-loot`（每個 environment 的 network secret 已放好正式 token），接著合併 ai-assistant PR：三個寫入 skill 改打 ingest API，例如 trending 第 8 步改讀 `/keys`，第 11 步改 `POST`；routine prompt 只引用 skill，不重複寫規則
-3. 合併 UI PR #2：讀取層換成 SQL，Status Server Action 改成 `UPDATE`，刪掉 `resolveDataSourceId`、`assertProps`、`lib/notion.ts`；同一個 PR 新增 `vercel.json` 的 `"regions": ["sin1"]`（D7）。不能提早改：function 先搬到 Singapore 卻還在讀美國的 Notion，會比現在更慢
+3. 合併 UI PR #2：讀取層換成 SQL，行為和現在一樣（部落格仍整張快取、不含 `summary`，分頁留給 PR #3，避免把單向門變得更大），Status Server Action 改成 `UPDATE`，刪掉 `resolveDataSourceId`、`assertProps`、`lib/notion.ts`；同一個 PR 新增 `vercel.json` 的 `"regions": ["sin1"]`（D7）。不能提早改：function 先搬到 Singapore 卻還在讀美國的 Notion，會比現在更慢
 4. 再跑一次 backfill，補上兩個 PR 合併之間寫進 Notion 的列（以 page id upsert，不會和 API 寫入的新 uuid 撞號）
 5. 驗證完成定義的第 3、4、6 條，並手動 `Run now` 一次 blog-radar；用 Vercel 的 deployment 資訊確認 prod 的 `regions` 是 `["sin1"]`
 
@@ -203,7 +225,12 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 
 - **loot-radar-triage**：改用 API（triage token 放在本機 env），view 讀取改成 `/keys` 和 `/recent`
 - **radar-rag**：先發訊息給 radar-rag session，說明引用連結的契約不變，只換資料來源；再改 `NotionClient` → 唯讀 role 的 JDBC 第二個 datasource；最後跑 eval 驗證完成定義第 5 條
-- **contract-guard**：刪掉 Notion schema 比對（schema 現在就在 UI repo 的 migration 裡，同一個 PR 內一致），保留寫入端活性檢查（改讀 `/api/ingest/health`）和 live-site oracle
+- **contract-guard**：刪掉 Notion schema 比對（schema 現在就在 UI repo 的 migration 裡，同一個 PR 內一致），保留寫入端活性檢查和 A11 容量警報（都改讀 `/api/ingest/health`）和 live-site oracle
+- **UI PR #3：部落格分頁和伺服器端搜尋**（D8、§5.1）。獨立一個 PR，是雙向門。驗證：
+  - `/blog` 的 HTML 大小不再隨文章數成長
+  - 一路按「載入更多」到底，篇數等於計數，沒有重複
+  - 搜尋一個只出現在全文摘要裡的詞，找得到那一篇
+  - 合併後 A11 對 blog 改成 N/A
 
 ### Phase 5 — 觀察和退役
 
@@ -222,11 +249,12 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 
 1. **所有 radar routine 共用同一個 cloud environment**（`env_01PuHZ…`，2026-10-29 查到的）。env var 是 environment 層級的設定，所以每個 routine 都看得到所有 token，§5 的範圍限制形同虛設。**已決定（2026-10-29）：拆成三個 environment**：`radar-trending`（github-trending）、`radar-blog`（blog-radar）、`radar-loot`（4 個 loot），每個只放自己那把 token；contract-guard 留在原本的 environment，只放 guard token。代價是網路 Full 和 setup 要設三份。
    **token 放在 environment 的 Network secrets，不放 env var**：env var 在 session 裡任何指令都讀得到；network secret 則是 Anthropic 的 agent proxy 在請求離開 VM 之後，才替指定 host（`whyisthistrending.vercel.app`）的請求加上 `Authorization: Bearer …`。token 從頭到尾不進 sandbox，被 prompt injection 也偷不走；最多只能拿它去打那個 host，而那把 token 的權限只限自己那張表。routine 打 API 時不用帶 token。
-2. **Neon Free 的 CU-hours 用完 → compute 停機到下個月**，網站和寫入一起掛掉。D6 估每月約 15 CU-h，但爬蟲流量沒算進去。要開 Neon 的用量通知，Phase 5 觀察期內每週看一次實際用量。
+2. **Neon Free 的 CU-hours 用完 → compute 停機到下個月**，網站和寫入一起掛掉。D6 估每月約 15 CU-h，但爬蟲流量和部落格搜尋（§5.1）沒算進去。要開 Neon 的用量通知，Phase 5 觀察期內每週看一次實際用量。
 3. **冷啟動**：閒置 5 分鐘後 compute 會休眠（Free plan 關不掉），第一次讀取多大約 1 s。被 `unstable_cache` 吸收，但 cache 剛過期的那一次 render 會比較慢。
 4. **Preview 不能寫到 prod 的 DB**：每個 PR 都有自己的 Preview deployment，裡面一樣有 ingest API 和 Status 寫入；指到 prod，QA 的測試資料就會混進正式資料，沒驗證過的 migration 也會直接打在 prod 上。**已決定（2026-10-29）：Preview 的 `DATABASE_URL` 指向 Neon `preview` branch**，只設在 Vercel 的 Preview scope；branch 資料變舊時從 parent reset。migration 一律先在這個 branch 上跑過，再套到 prod。
    **`INGEST_TOKEN_*` 只設在 Vercel 的 Production scope**，Preview scope 用另一組測試值。Preview 會跑還沒 merge 的程式碼（包括升級進來的第三方套件）；它要是拿得到正式 token，就能繞過 `preview` branch，直接打 prod 的 ingest API 寫正式資料。Preview 上的 QA 只打 `preview` branch，用測試值就夠了。
-5. **Notion connector 還會留在 routine 裡**（archive-memory 需要它）。靠 Phase 5 撤銷分享來強制擋住，而不是靠 prompt。
+5. **部落格可能在搬遷之前就先撞到 2 MB**：contract-guard 的 A11 會在 1.5 MB 時警告，照目前的速度約在 2027 年 5 月，離上限還有幾個月。到時如果 PR #3 還沒做，先把 `Comment` 也移出列表快取（約省兩成，代價是列表看不到點評）擋一陣子，不要在 Notion 上另外做一套分頁。
+6. **Notion connector 還會留在 routine 裡**（archive-memory 需要它）。靠 Phase 5 撤銷分享來強制擋住，而不是靠 prompt。
 
 ## 9. 會變成過時、要一起更新的文件
 
@@ -242,7 +270,8 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 | 部分 | 估計 |
 |---|---|
 | Phase 0 | 半天 |
-| UI（兩個 PR） | 2–3 天 |
+| UI PR #1、#2 | 2–3 天 |
+| UI PR #3（部落格分頁和搜尋） | 1–2 天 |
 | ai-assistant 寫入端 | 1 天 |
 | triage + radar-rag + guard | 1 天 |
 | 觀察期 | 2 週（日曆時間，不是工時） |
