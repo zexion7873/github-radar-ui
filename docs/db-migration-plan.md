@@ -116,7 +116,7 @@ CREATE UNIQUE INDEX blog_url ON blog (url);
 
 - **CHECK 的值域已經用 Phase 0 dry-run 的實際資料核對過**（2026-10-29）：Category、Maintained、Risk、Status、blog Type 都落在草稿的值域內；loot `Type` 原本的草稿錯了，已改成聯集。
 - **`license` 刻意不加 CHECK**：Notion 裡 `AGPL-3.0` 和 `AGPL-3.0-only` 兩種寫法並存，而且 SPDX 清單本來就是開放的。
-- **unique index 直接放在 init migration**：dry-run 查到三種去重鍵都是 0 重複、0 空值。backfill 如果真的撞到重複，會直接報錯失敗，不會悄悄寫進去。
+- **unique index 直接放在 init migration**：dry-run 查到三種去重鍵都是 0 重複、0 空值。**但 2026-12-17 blog 已經有 3 組重複 URL**（11 月初寫入，zexion7873/ai-assistant#34），backfill 之前要先清掉，並重跑一次 dry-run。backfill 如果真的撞到重複，會直接報錯失敗，不會悄悄寫進去。
 - **`normalizeCJKPunct` 留在讀取端**：手術式改動，不在這次順手搬家。
 
 ## 5. Ingest API 契約
