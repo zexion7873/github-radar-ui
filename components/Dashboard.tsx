@@ -382,9 +382,9 @@ export default function Dashboard({
                     </a>
                     {b.source && <Badge tone="muted">{b.source}</Badge>}
                   </div>
-                  {(b.brief || b.summary) && (
+                  {b.brief && (
                     <p className="line-clamp-2 font-serif-text text-sm leading-relaxed text-muted">
-                      {b.brief || b.summary}
+                      {b.brief}
                     </p>
                   )}
                 </div>

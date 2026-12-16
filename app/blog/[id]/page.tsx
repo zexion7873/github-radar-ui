@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { fetchBlog } from "@/lib/data";
+import { fetchBlogPost } from "@/lib/data";
 import { TABLES } from "@/lib/config";
 import { Badge, DataError, formatWeek } from "@/components/ui";
 import { splitSummary } from "@/lib/summary";
@@ -13,10 +13,10 @@ export default async function Page({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const result = await fetchBlog(TABLES.blog);
+  const result = await fetchBlogPost(TABLES.blog, id);
   if (!result.ok) return <DataError error={result.error} />;
 
-  const post = result.rows.find((r) => r.id === id);
+  const [post] = result.rows;
   if (!post) notFound();
 
   // Letters only: a leading 「 makes ::first-letter swallow the quote and the

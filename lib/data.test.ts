@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   askExamples,
   assertProps,
   currentChart,
+  fetchBlog,
+  fetchBlogPost,
   latestPerRepo,
   momentumByRepo,
   repoMomentum,
@@ -13,6 +15,8 @@ import {
   type WeekPoint,
 } from "./data";
 import { NotionError, type NotionPage } from "./notion";
+
+vi.mock("next/cache", () => ({ unstable_cache: (read: unknown) => read }));
 
 const trending = (repo: string, week: string | null): TrendingRow => ({
   id: `${repo}-${week}`,
@@ -245,7 +249,6 @@ describe("askExamples", () => {
     published: null,
     archived,
     brief: "",
-    summary: "",
     comment: "",
   });
   const now = new Date("2026-10-12T05:00:00Z");
@@ -279,5 +282,64 @@ describe("askExamples", () => {
   it("returns nothing it cannot prove is indexed", () => {
     const rows = [t("only/week", "2026-10-12", 9000, "agents")];
     expect(askExamples(rows, [post("Fresh post", "2026-10-10"), post("No date", null)], now)).toEqual([]);
+  });
+});
+
+describe("blog reads", () => {
+  const rich = (s: string) => ({ rich_text: [{ plain_text: s }] });
+  const blogPage = {
+    id: "post-1",
+    properties: {
+      Title: { title: [{ plain_text: "A post" }] },
+      URL: { url: "https://example.com/a" },
+      Source: rich("Example"),
+      Type: { select: { name: "official" } },
+      Author: rich(""),
+      Published: { date: { start: "2026-12-01" } },
+      Archived: { date: { start: "2026-12-02" } },
+      Brief: rich("短"),
+      Summary: rich("很長的全文摘要"),
+      Comment: rich("評"),
+    },
+  };
+  let paths: string[];
+
+  beforeEach(() => {
+    paths = [];
+    vi.stubEnv("NOTION_TOKEN", "ntn_test");
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = url.replace("https://api.notion.com/v1", "");
+      paths.push(path);
+      // Any page id resolves, as with the real token, which also reads the loot ledgers.
+      const body = path.endsWith("/query")
+        ? { results: [blogPage], has_more: false, next_cursor: null }
+        : path.startsWith("/pages/")
+          ? blogPage
+          : {};
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps the full summary out of the cached list", async () => {
+    const result = await fetchBlog("blog-ds");
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify(result)).toContain("A post");
+    expect(JSON.stringify(result)).not.toContain("很長的全文摘要");
+  });
+
+  it("reads the summary with the one post", async () => {
+    expect(await fetchBlogPost("blog-ds", "post-1")).toMatchObject({
+      ok: true,
+      rows: [{ id: "post-1", title: "A post", summary: "很長的全文摘要" }],
+    });
+  });
+
+  it("never reads a page that is not a blog post", async () => {
+    expect(await fetchBlogPost("blog-ds", "loot-row")).toEqual({ ok: true, rows: [] });
+    expect(paths).toEqual(["/data_sources/blog-ds", "/data_sources/blog-ds/query"]);
   });
 });

@@ -34,6 +34,13 @@ Gotchas that will bite you:
   create + backfill the column before the UI can read it.
 - **Verifying a Notion change on dev?** `unstable_cache` holds reads for 600s. Wipe
   `.next` (not just restart dev) or you'll test against stale data and think it failed.
+- **A table read must stay under 2 MB as JSON.** Each table is one `unstable_cache`
+  entry, and Vercel never stores an entry over 2 MB. Nothing logs it: every render just
+  pages through all of Notion again. `next start` has no such limit, so only production
+  shows it (compare `curl` total times). The limit appears to count bytes, and a Chinese
+  character is 3. So the blog list leaves out `Summary`, and `/blog/[id]` reads it per
+  post through `fetchBlogPost`, which checks the id is a blog post first: that route is
+  public and the token also reads the private loot ledgers.
 - **`lib/data.ts` is `server-only`.** Never import its values into a `"use client"`
   component (build poison) — compute server-side and pass as a prop, the way `series` /
   `momentum` reach `TrendingList`.

@@ -3,6 +3,7 @@ import { unstable_cache } from "next/cache";
 import {
   resolveDataSourceId,
   queryAll,
+  getPage,
   text,
   num,
   sel,
@@ -57,9 +58,10 @@ export type BlogRow = {
   published: string | null;
   archived: string | null;
   brief: string;
-  summary: string;
   comment: string;
 };
+
+export type BlogPost = BlogRow & { summary: string };
 
 export type Result<T> = { ok: true; rows: T[] } | { ok: false; error: string };
 
@@ -130,14 +132,35 @@ export function assertProps(page: NotionPage, expected: readonly string[]): void
   }
 }
 
-async function load<T>(
+async function cached<T>(
+  read: () => Promise<T[]>,
+  key: string[],
+  tag: string,
+): Promise<Result<T>> {
+  const cachedRead = unstable_cache(read, key, {
+    revalidate: REVALIDATE_SECONDS,
+    tags: ["notion", tag],
+  });
+  try {
+    return { ok: true, rows: await cachedRead() };
+  } catch (e) {
+    console.error("Notion read failed:", e);
+    const error =
+      e instanceof NotionError ? e.message : "Unexpected error reading Notion";
+    return { ok: false, error };
+  }
+}
+
+// The whole table is one cache entry, and Vercel silently never caches an entry
+// over 2 MB: every render then re-reads all of Notion.
+function load<T>(
   uuid: string,
   sorts: Sort[],
   expected: readonly string[],
   map: (page: NotionPage) => T,
   tag: string,
 ): Promise<Result<T>> {
-  const read = unstable_cache(
+  return cached(
     async () => {
       const dataSourceId = await resolveDataSourceId(uuid);
       const pages = await queryAll(dataSourceId, { sorts });
@@ -145,16 +168,8 @@ async function load<T>(
       return pages.map(map);
     },
     ["notion-table", uuid],
-    { revalidate: REVALIDATE_SECONDS, tags: ["notion", tag] },
+    tag,
   );
-  try {
-    return { ok: true, rows: await read() };
-  } catch (e) {
-    console.error("Notion read failed:", e);
-    const error =
-      e instanceof NotionError ? e.message : "Unexpected error reading Notion";
-    return { ok: false, error };
-  }
 }
 
 // The raw archive, one row per repo per week. Deduping here would blank every
@@ -296,7 +311,8 @@ export function fetchLoot(uuid: string): Promise<Result<LootRow>> {
   );
 }
 
-// One row per post, so no latestPerRepo().
+// One row per post, so no latestPerRepo(). No Summary: it is three quarters of
+// the table's bytes and puts the entry over load()'s 2 MB limit.
 export function fetchBlog(uuid: string): Promise<Result<BlogRow>> {
   const P = BLOG_PROPS;
   return load(
@@ -321,10 +337,29 @@ export function fetchBlog(uuid: string): Promise<Result<BlogRow>> {
         published: dateStart(p, P.published),
         archived: dateStart(p, P.archived),
         brief: text(p, P.brief),
-        summary: text(p, P.summary),
         comment: text(p, P.comment),
       };
     },
+    "notion:blog",
+  );
+}
+
+// Empty rows when the id is not a blog post. That check must come before the page
+// read: the route is public and the token can also read the private loot ledgers.
+export async function fetchBlogPost(
+  uuid: string,
+  id: string,
+): Promise<Result<BlogPost>> {
+  const list = await fetchBlog(uuid);
+  if (!list.ok) return list;
+  const row = list.rows.find((r) => r.id === id);
+  if (!row) return { ok: true, rows: [] };
+  return cached(
+    async () => {
+      const page = await getPage(id);
+      return [{ ...row, summary: text(page.properties, BLOG_PROPS.summary) }];
+    },
+    ["notion-blog-post", id],
     "notion:blog",
   );
 }

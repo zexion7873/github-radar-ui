@@ -80,7 +80,6 @@ export default function BlogList({ rows }: { rows: BlogRow[] }) {
       r = r.filter(
         (x) =>
           x.title.toLowerCase().includes(q) ||
-          x.summary.toLowerCase().includes(q) ||
           x.brief.toLowerCase().includes(q) ||
           x.comment.toLowerCase().includes(q),
       );
@@ -108,8 +107,6 @@ export default function BlogList({ rows }: { rows: BlogRow[] }) {
   function card(r: BlogRow) {
     const isNew =
       !!r.archived && latestArchived - Date.parse(r.archived) < WEEK_MS;
-    // The brief, as on the dashboard; the summary only when a post has none.
-    const body = r.brief || r.summary;
     return (
       <article
         key={r.id}
@@ -139,9 +136,9 @@ export default function BlogList({ rows }: { rows: BlogRow[] }) {
             {r.author && <span>{r.author}</span>}
             {r.published && <span>{formatWeek(r.published)}</span>}
           </div>
-          {body && (
+          {r.brief && (
             <p className="line-clamp-3 font-serif-text text-[0.9375rem] leading-relaxed text-foreground">
-              {body}
+              {r.brief}
             </p>
           )}
         </div>
@@ -163,8 +160,8 @@ export default function BlogList({ rows }: { rows: BlogRow[] }) {
             type="search"
             value={query}
             onChange={(e) => search(e.target.value)}
-            aria-label="搜尋標題或摘要"
-            placeholder="搜尋標題或摘要…"
+            aria-label="搜尋標題、簡介或點評"
+            placeholder="搜尋標題、簡介或點評…"
             className={inputClass}
           />
         </div>

@@ -114,6 +114,10 @@ export async function updateSelect(
   });
 }
 
+export function getPage(pageId: string): Promise<NotionPage> {
+  return notionFetch(`/pages/${pageId}`, { method: "GET" });
+}
+
 export async function queryAll(
   dataSourceId: string,
   body: Record<string, unknown>,
